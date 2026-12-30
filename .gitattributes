@@ -1,2 +1,5 @@
 *.png binary
 *.exe binary
+*.py text eol=lf
+*.spec text eol=lf
+*.yml text eol=lf

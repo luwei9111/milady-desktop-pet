@@ -1,0 +1,93 @@
+# Builds and tests the Mac and Linux versions. Pushing a tag like v1.1.0 also publishes a release.
+name: build
+on:
+  push:
+    branches: [main, mac-linux]
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, out: MiladyPet-mac-apple-silicon.zip }
+          - { os: macos-15-intel, out: MiladyPet-mac-intel.zip }
+          - { os: ubuntu-22.04, out: MiladyPet-linux-x64.tar.gz }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq xvfb openbox xdotool libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 libxss1 libdbus-1-3
+      - run: python -m pip install -q PySide6-Essentials==6.8.3 pyinstaller==6.11.1 pillow
+      - run: pyinstaller --noconfirm --log-level WARN milady_pet.spec
+      - name: Package
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            codesign --verify --deep --strict dist/MiladyPet.app
+            ditto -c -k --keepParent dist/MiladyPet.app ${{ matrix.out }}
+          else
+            tar -czf ${{ matrix.out }} -C dist MiladyPet
+          fi
+          ls -l ${{ matrix.out }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.out }}", path: "${{ matrix.out }}", if-no-files-found: error }
+  # Tests the packaged download itself on a fresh machine, not the build folder.
+  test:
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, out: MiladyPet-mac-apple-silicon.zip }
+          - { os: macos-15-intel, out: MiladyPet-mac-intel.zip }
+          - { os: ubuntu-22.04, out: MiladyPet-linux-x64.tar.gz }
+          - { os: ubuntu-24.04, out: MiladyPet-linux-x64.tar.gz }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: "${{ matrix.out }}" }
+      - name: Self-test
+        run: |
+          set -o pipefail
+          mkdir shots
+          if [ "$RUNNER_OS" = macOS ]; then
+            ditto -x -k ${{ matrix.out }} .
+            ./MiladyPet.app/Contents/MacOS/MiladyPet --selftest shots 2>&1 | tee log.txt || bad=1
+          else
+            sudo apt-get update -q && sudo apt-get install -yq xvfb openbox xdotool libegl1 libxkbcommon-x11-0 libxss1 >/dev/null
+            tar -xzf ${{ matrix.out }}
+            xvfb-run -a -s "-screen 0 1600x900x24" sh -c 'openbox & sleep 1; ./MiladyPet --selftest shots' 2>&1 | tee log.txt || bad=1
+          fi
+          msg=$(tail -40 log.txt | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::notice title=selftest ${{ matrix.os }}::$msg"
+          exit ${bad:-0}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "shots-${{ matrix.os }}", path: shots }
+  release:
+    needs: [build, test]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { pattern: "MiladyPet-*", merge-multiple: true, path: out }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp MiladyPet.exe out/MiladyPet-windows.exe
+          gh release create "$GITHUB_REF_NAME" out/* --title "Milady Desktop Pet $GITHUB_REF_NAME" \
+            --notes "Downloads for Windows, Mac and Linux. See the README for how to open her the first time."
